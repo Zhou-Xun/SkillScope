@@ -4,57 +4,67 @@ import SkillScopeCore
 @main
 struct SkillScopeCLI {
     static func main() async {
-        let args = Array(CommandLine.arguments.dropFirst())
-        let includeUsage = args.contains("--usage")
-        let extraProjects = args.enumerated().compactMap { idx, val -> String? in
-            if val == "--project", idx + 1 < args.count {
-                return args[idx + 1]
-            }
-            return nil
+        let options: SkillQueryOptions
+        do {
+            options = try SkillQueryOptions.parse(arguments: Array(CommandLine.arguments.dropFirst()))
+        } catch {
+            writeStandardError("Error: \(error.localizedDescription)\nRun 'skillscope --help' for usage.\n")
+            exit(2)
+        }
+
+        if options.showHelp {
+            print(SkillQueryOptions.helpText)
+            exit(0)
         }
 
         let registry = ProjectRegistry()
         var projects = registry.loadProjects(includeAutoDiscovered: true)
-        for p in extraProjects {
-            let std = URL(fileURLWithPath: p).standardizedFileURL.path
-            if !projects.contains(where: { $0.rootPath == std }) {
-                let isGit = FileManager.default.fileExists(atPath: URL(fileURLWithPath: std).appendingPathComponent(".git").path)
+        for rawPath in options.extraProjectPaths {
+            let expanded = (rawPath as NSString).expandingTildeInPath
+            let standardized = URL(fileURLWithPath: expanded).standardizedFileURL.path
+            if !projects.contains(where: { $0.rootPath == standardized }) {
+                let isGit = GitIgnoreChecker.resolveGitDirectory(projectRoot: standardized) != nil
                 projects.append(ProjectReference(
-                    name: URL(fileURLWithPath: std).lastPathComponent,
-                    rootPath: std,
+                    name: URL(fileURLWithPath: standardized).lastPathComponent,
+                    rootPath: standardized,
                     isGitRepository: isGit
                 ))
             }
         }
 
-        let scanner = SkillScanner()
-        let inventory = scanner.scan(configuration: ScanConfiguration(projects: projects))
+        let inventory = SkillScanner().scan(configuration: ScanConfiguration(projects: projects))
 
-        let byScope = Dictionary(grouping: inventory.skills, by: { $0.scope.category })
-        print("SkillScope CLI Probe")
-        print("  Scanned skills: \(inventory.skills.count) in \(inventory.scanDurationMs)ms")
-        print("  Projects monitored: \(projects.count)")
-        for scope in ScopeCategory.allCases {
-            print("    - \(scope.title): \(byScope[scope]?.count ?? 0)")
+        let usage: UsageIndexSnapshot?
+        if options.requiresUsageScan {
+            let knownNames = Set(inventory.skills.map(\.normalizedKey))
+            usage = await UsageIndexEngine().buildIndex(knownSkillNames: knownNames)
+        } else {
+            usage = nil
         }
 
-        if includeUsage {
-            let knownNames = Set(inventory.skills.map(\.normalizedKey))
-            let engine = UsageIndexEngine()
-            let usage = await engine.buildIndex(knownSkillNames: knownNames)
-            print("  Usage scan: \(usage.totalFilesScanned) files (\(usage.cacheHits) cached, \(usage.filesParsed) parsed) in \(usage.scanDurationMs)ms, \(usage.totalEvents) events")
-            let ranked = inventory.skills
-                .map { ($0, usage.stats(for: $0)) }
-                .filter { $0.1.totalInvocations > 0 }
-                .sorted { $0.1.totalInvocations > $1.1.totalInvocations }
-            print("  Top used installed skills:")
-            var printed = Set<String>()
-            for (skill, stats) in ranked {
-                if printed.contains(skill.normalizedKey) { continue }
-                printed.insert(skill.normalizedKey)
-                print("    - \(skill.name) [\(skill.scope.category.title) / \(skill.agent.shortName)]: \(stats.totalInvocations) calls, \(stats.distinctSessions) sessions, 30d=\(stats.callsLast30Days)")
-                if printed.count >= 15 { break }
+        let result = SkillQueryEngine.execute(
+            inventory: inventory,
+            usage: usage,
+            options: options
+        )
+
+        if options.outputJSON {
+            do {
+                let data = try SkillQueryEngine.encodeJSON(result)
+                FileHandle.standardOutput.write(data)
+                FileHandle.standardOutput.write(Data([0x0A]))
+            } catch {
+                writeStandardError("Error: Failed to encode JSON: \(error.localizedDescription)\n")
+                exit(1)
             }
+        } else {
+            print(SkillQueryEngine.renderHumanText(result))
+        }
+    }
+
+    private static func writeStandardError(_ text: String) {
+        if let data = text.data(using: .utf8) {
+            FileHandle.standardError.write(data)
         }
     }
 }
