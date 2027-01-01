@@ -2,5 +2,6 @@
 .swiftpm/
 dist/
 *.app/
+.verify-screenshots/
 .DS_Store
 decisions.tsv

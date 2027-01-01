@@ -1,0 +1,38 @@
+name: macOS CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Print Swift toolchain version
+        run: swift --version
+
+      - name: Build and run behavioral tests
+        run: |
+          swift build -c release --product SkillScopeTests
+          .build/release/SkillScopeTests
+
+      - name: Build CLI probe
+        run: swift build -c release --product SkillScopeCLI
+
+      - name: Package SkillScope.app bundle
+        run: |
+          bash Scripts/build-app.sh
+          codesign --verify --verbose=2 dist/SkillScope.app
+          ditto -c -k --sequesterRsrc --keepParent dist/SkillScope.app dist/SkillScope-macos-arm64.zip
+
+      - name: Upload app bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SkillScope-macos-arm64
+          path: dist/SkillScope-macos-arm64.zip
+          retention-days: 14
