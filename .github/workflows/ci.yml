@@ -21,13 +21,15 @@ jobs:
           swift build -c release --product SkillScopeTests
           .build/release/SkillScopeTests
 
-      - name: Build CLI probe
+      - name: Build read-only CLI
         run: swift build -c release --product SkillScopeCLI
 
       - name: Package SkillScope.app bundle
         run: |
           bash Scripts/build-app.sh
-          codesign --verify --verbose=2 dist/SkillScope.app
+          codesign --verify --deep --strict --verbose=2 dist/SkillScope.app
+          test -x dist/SkillScope.app/Contents/MacOS/skillscope
+          dist/SkillScope.app/Contents/MacOS/skillscope --json --scope allUsers | python3 -m json.tool > /dev/null
           ditto -c -k --sequesterRsrc --keepParent dist/SkillScope.app dist/SkillScope-macos-arm64.zip
 
       - name: Upload app bundle artifact

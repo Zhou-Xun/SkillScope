@@ -30,12 +30,43 @@ SkillScope 是一款原生 macOS（SwiftUI + Swift Charts）开发者应用，�
 - `⌘R`：重新扫描全部技能与会话日志。
 - `⌘⌫`：将选中技能移到废纸篓（弹出路径确认框）。
 
-### 命令行探针
+### 只读命令行工具 (`skillscope`)
 
-不打开界面即可在终端查看扫描结果与使用频率排名：
+`Scripts/build-app.sh` 会将只读查询工具 `skillscope` 一并打包到 `dist/SkillScope.app/Contents/MacOS/skillscope`。该工具只读取技能目录和会话日志，不执行删除、移动、停用、创建或编辑操作。如果传入 `delete`、`move`、`disable`、`edit` 等写入动作，命令行会以退出码 `2` 拒绝执行，所有修改操作统一在 macOS 界面内完成。
 
-	swift run -c release SkillScopeCLI --usage
-	swift run -c release SkillScopeCLI --usage --project /path/to/your/repo
+可以直接运行应用包内的二进制，也可以软链到 `~/.local/bin/skillscope` 方便终端或 Agent 调用：
+
+	mkdir -p ~/.local/bin
+	ln -sf "$(pwd)/dist/SkillScope.app/Contents/MacOS/skillscope" ~/.local/bin/skillscope
+
+如果已将应用复制到 `/Applications/SkillScope.app`，可将目标路径改为 `/Applications/SkillScope.app/Contents/MacOS/skillscope`。开发期也可以通过 `swift run -c release SkillScopeCLI` 直接运行。
+
+常用参数：
+
+| 参数 | 说明 |
+|---|---|
+| `--json` | 输出结构化 JSON（包含 `schemaVersion: 1`、`readOnly: true`、`filters`、`summary`、`skills` 与 `duplicates`） |
+| `--scope <值>` | 按作用范围筛选，支持 `projectUser`、`projectGroup`、`allUsers`，可重复传参或用逗号分隔 |
+| `--usage` | 扫描本地会话日志并附加调用统计 |
+| `--unused` | 仅返回调用次数为 `0` 的技能（自动开启 `--usage`） |
+| `--duplicates` | 仅返回同名多处安装的技能，并在 `duplicates` 中区分软链接与冗余独立副本 |
+| `--no-builtin` | 排除工具内置的只读系统技能 |
+| `--project <路径>` | 追加扫描指定项目目录（可重复传参） |
+| `-h`, `--help` | 查看参数说明 |
+
+Agent 查询示例：
+
+	# 列出本机所有未使用的技能（JSON 格式，排除内置只读技能）
+	dist/SkillScope.app/Contents/MacOS/skillscope --json --unused --no-builtin
+
+	# 排查全局范围内的重复安装与冗余副本，并附带真实调用次数
+	dist/SkillScope.app/Contents/MacOS/skillscope --json --scope allUsers --duplicates --usage
+
+	# 找出重复安装中调用为 0 的副本，同时在 duplicates 列表中保留同组活跃副本以便对比
+	dist/SkillScope.app/Contents/MacOS/skillscope --json --duplicates --unused
+
+	# 仅查询指定仓库内的项目用户与项目组技能
+	dist/SkillScope.app/Contents/MacOS/skillscope --json --scope projectUser,projectGroup --project /path/to/your/repo
 
 ## 三种作用范围规则
 
@@ -57,9 +88,9 @@ SkillScope 是一款原生 macOS（SwiftUI + Swift Charts）开发者应用，�
 
 项目按核心库与界面壳解耦组织：
 
-- `Sources/SkillScopeCore/`：领域模型、YAML frontmatter 解析、`.gitignore`/worktree 规则匹配、技能发现、日志增量索引与安全变更引擎（零 UI 依赖）。
+- `Sources/SkillScopeCore/`：领域模型、YAML frontmatter 解析、`.gitignore`/worktree 规则匹配、技能发现、日志增量索引、只读查询引擎与安全变更引擎（零 UI 依赖）。
 - `Sources/SkillScopeApp/`：SwiftUI + AppKit 原生三栏界面与弹窗。
-- `Sources/SkillScopeCLI/`：用于调试与基准测试的命令行入口。
+- `Sources/SkillScopeCLI/`：只读结构化查询命令行入口（打包为 `SkillScope.app/Contents/MacOS/skillscope`）。
 - `Sources/SkillScopeTests/`：不依赖 XCTest 的行为测试套件。
 
 提交代码前请运行完整校验：
