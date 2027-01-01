@@ -3,6 +3,8 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_NAME="SkillScope"
+CLI_PRODUCT="SkillScopeCLI"
+CLI_BINARY_NAME="skillscope"
 BUILD_DIR="$ROOT_DIR/.build/release"
 DIST_DIR="$ROOT_DIR/dist"
 APP_BUNDLE="$DIST_DIR/${APP_NAME}.app"
@@ -10,15 +12,17 @@ CONTENTS="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
 RESOURCES_DIR="$CONTENTS/Resources"
 
-echo "[1/4] Building ${APP_NAME} (release)..."
+echo "[1/4] Building ${APP_NAME} and ${CLI_PRODUCT} (release)..."
 cd "$ROOT_DIR"
 swift build -c release --product "$APP_NAME"
+swift build -c release --product "$CLI_PRODUCT"
 
 echo "[2/4] Assembling app bundle at ${APP_BUNDLE}..."
 rm -rf "$APP_BUNDLE"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 cp "$BUILD_DIR/$APP_NAME" "$MACOS_DIR/$APP_NAME"
-chmod +x "$MACOS_DIR/$APP_NAME"
+cp "$BUILD_DIR/$CLI_PRODUCT" "$MACOS_DIR/$CLI_BINARY_NAME"
+chmod +x "$MACOS_DIR/$APP_NAME" "$MACOS_DIR/$CLI_BINARY_NAME"
 
 echo "[3/4] Generating native macOS AppIcon.icns..."
 TMP_ICON_DIR="$(mktemp -d)"
@@ -192,5 +196,7 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
 PLIST
 
 echo "[4/4] Ad-hoc signing ${APP_BUNDLE}..."
-codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
+codesign --force --sign - "$MACOS_DIR/$CLI_BINARY_NAME"
+codesign --force --deep --sign - "$APP_BUNDLE"
+codesign --verify --deep --strict "$APP_BUNDLE"
 echo "Done: ${APP_BUNDLE}"

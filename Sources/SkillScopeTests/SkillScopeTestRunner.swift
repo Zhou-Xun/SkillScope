@@ -431,6 +431,312 @@ struct SkillScopeTestMain {
             }
         }
 
+        await runner.test("SkillQueryOptions parses flags, repeatable/comma scopes, projects, help, and rejects write verbs") {
+            let defaults = try SkillQueryOptions.parse(arguments: [])
+            try runner.expectEqual(defaults, SkillQueryOptions())
+            try runner.expectEqual(defaults.requiresUsageScan, false)
+
+            let full = try SkillQueryOptions.parse(arguments: [
+                "--json",
+                "--scope", "projectUser,projectGroup",
+                "--scope", "allUsers",
+                "--unused",
+                "--duplicates",
+                "--no-builtin",
+                "--project", "/tmp/repo-a",
+                "--project=/tmp/repo-b"
+            ])
+            try runner.expectEqual(full.outputJSON, true)
+            try runner.expectEqual(full.includeUsage, false)
+            try runner.expectEqual(full.unusedOnly, true)
+            try runner.expectEqual(full.requiresUsageScan, true)
+            try runner.expectEqual(full.duplicatesOnly, true)
+            try runner.expectEqual(full.excludeBuiltIn, true)
+            try runner.expectEqual(full.scopes, [.projectUser, .projectGroup, .allUsers])
+            try runner.expectEqual(full.extraProjectPaths, ["/tmp/repo-a", "/tmp/repo-b"])
+
+            let equalsScope = try SkillQueryOptions.parse(arguments: ["--scope=projectUser,allUsers", "--usage"])
+            try runner.expectEqual(equalsScope.scopes, [.projectUser, .allUsers])
+            try runner.expectEqual(equalsScope.requiresUsageScan, true)
+
+            let shortHelp = try SkillQueryOptions.parse(arguments: ["-h"])
+            try runner.expectEqual(shortHelp.showHelp, true)
+            let longHelp = try SkillQueryOptions.parse(arguments: ["--help"])
+            try runner.expectEqual(longHelp.showHelp, true)
+
+            try runner.expectThrows(SkillQueryParseError.invalidScope("invalid")) {
+                _ = try SkillQueryOptions.parse(arguments: ["--scope", "invalid"])
+            }
+            try runner.expectThrows(SkillQueryParseError.invalidScope("")) {
+                _ = try SkillQueryOptions.parse(arguments: ["--scope", "projectUser,"])
+            }
+            try runner.expectThrows(SkillQueryParseError.missingValue("--scope")) {
+                _ = try SkillQueryOptions.parse(arguments: ["--scope"])
+            }
+            try runner.expectThrows(SkillQueryParseError.missingValue("--scope")) {
+                _ = try SkillQueryOptions.parse(arguments: ["--scope", "--json"])
+            }
+            try runner.expectThrows(SkillQueryParseError.missingValue("--project")) {
+                _ = try SkillQueryOptions.parse(arguments: ["--project"])
+            }
+            try runner.expectThrows(SkillQueryParseError.unknownArgument("--unknown-flag")) {
+                _ = try SkillQueryOptions.parse(arguments: ["--unknown-flag"])
+            }
+
+            let blockedVerbs = [
+                "delete", "trash", "remove", "move", "transfer",
+                "disable", "enable", "create", "import", "edit", "DELETE"
+            ]
+            for verb in blockedVerbs {
+                try runner.expectThrows(SkillQueryParseError.readOnlyUnsupported(verb)) {
+                    _ = try SkillQueryOptions.parse(arguments: [verb, "some-skill"])
+                }
+            }
+            let readOnlyMessage = SkillQueryParseError.readOnlyUnsupported("delete").errorDescription ?? ""
+            try runner.expect(readOnlyMessage.lowercased().contains("read-only"))
+        }
+
+        await runner.test("SkillQueryEngine filters scopes, detects symlink vs redundant duplicates, combines --duplicates --unused, and round-trips JSON") {
+            let fixedNow = Date(timeIntervalSince1970: 1_767_225_600)
+            let project = ProjectReference(name: "demo-repo", rootPath: "/workspace/demo-repo", isGitRepository: true)
+
+            func makeSkill(
+                name: String,
+                scope: SkillScope,
+                agent: SkillAgent,
+                mutability: MutabilityPolicy = .mutable,
+                path: String,
+                canonical: String? = nil,
+                lifecycle: SkillLifecycle = .enabled
+            ) -> SkillRecord {
+                SkillRecord(
+                    name: name,
+                    folderName: name,
+                    description: "\(name) description",
+                    scope: scope,
+                    agent: agent,
+                    lifecycle: lifecycle,
+                    mutability: mutability,
+                    skillDirectory: SkillPath(path),
+                    definitionFile: SkillPath("\(path)/SKILL.md"),
+                    resolvedCanonicalDirectory: canonical ?? path,
+                    frontmatter: SkillFrontmatter(name: name, description: "\(name) description"),
+                    fileCount: 2,
+                    totalBytes: 512,
+                    modifiedAt: fixedNow
+                )
+            }
+
+            let linkOrigin = makeSkill(
+                name: "shared-link",
+                scope: .allUsers(.currentUserGlobal),
+                agent: .agents,
+                path: "/home/dev/.agents/skills/shared-link"
+            )
+            let linkAlias = makeSkill(
+                name: "shared-link",
+                scope: .allUsers(.currentUserGlobal),
+                agent: .claude,
+                mutability: .symlink(targetPath: "/home/dev/.agents/skills/shared-link"),
+                path: "/home/dev/.claude/skills/shared-link",
+                canonical: "/home/dev/.agents/skills/shared-link"
+            )
+            let copyActive = makeSkill(
+                name: "dup-copy",
+                scope: .allUsers(.currentUserGlobal),
+                agent: .codex,
+                path: "/home/dev/.codex/skills/dup-copy"
+            )
+            let copyUnused = makeSkill(
+                name: "dup-copy",
+                scope: .allUsers(.currentUserGlobal),
+                agent: .cursor,
+                path: "/home/dev/.cursor/skills/dup-copy"
+            )
+            let builtin = makeSkill(
+                name: "sys-builtin",
+                scope: .allUsers(.builtInSystem),
+                agent: .cursor,
+                mutability: .readOnlySystem(reason: "built-in"),
+                path: "/home/dev/.cursor/skills-cursor/sys-builtin"
+            )
+            let projUser = makeSkill(
+                name: "local-helper",
+                scope: .projectUser(project),
+                agent: .claude,
+                path: "/workspace/demo-repo/.claude/skills.local/local-helper"
+            )
+            let projGroup = makeSkill(
+                name: "team-lint",
+                scope: .projectGroup(project),
+                agent: .claude,
+                path: "/workspace/demo-repo/.claude/skills/team-lint"
+            )
+
+            let inventory = SkillInventorySnapshot(
+                skills: [linkOrigin, linkAlias, copyActive, copyUnused, builtin, projUser, projGroup],
+                projects: [project],
+                scannedAt: fixedNow,
+                scanDurationMs: 12
+            )
+
+            let events = [
+                UsageEvent(
+                    skillName: "shared-link",
+                    skillPath: linkOrigin.resolvedCanonicalDirectory,
+                    source: .claude,
+                    matchKind: .definitionRead,
+                    sessionId: "s1",
+                    projectHint: nil,
+                    timestamp: fixedNow
+                ),
+                UsageEvent(
+                    skillName: "dup-copy",
+                    skillPath: copyActive.resolvedCanonicalDirectory,
+                    source: .codex,
+                    matchKind: .definitionRead,
+                    sessionId: "s2",
+                    projectHint: nil,
+                    timestamp: fixedNow
+                ),
+                UsageEvent(
+                    skillName: "dup-copy",
+                    skillPath: copyActive.resolvedCanonicalDirectory,
+                    source: .cursor,
+                    matchKind: .definitionRead,
+                    sessionId: "s3",
+                    projectHint: nil,
+                    timestamp: fixedNow
+                ),
+                UsageEvent(
+                    skillName: "team-lint",
+                    skillPath: projGroup.resolvedCanonicalDirectory,
+                    source: .claude,
+                    matchKind: .definitionRead,
+                    sessionId: "s4",
+                    projectHint: nil,
+                    timestamp: fixedNow
+                )
+            ]
+            let agg = UsageIndexEngine.aggregate(events: events, now: fixedNow)
+            let usage = UsageIndexSnapshot(
+                statsBySkillKey: agg.byKey,
+                statsByCanonicalPath: agg.byPath,
+                pathlessStatsBySkillKey: agg.pathlessByKey,
+                totalFilesScanned: 4,
+                cacheHits: 2,
+                filesParsed: 2,
+                totalEvents: events.count,
+                scanDurationMs: 8,
+                indexedAt: fixedNow
+            )
+
+            let projectUserOnly = SkillQueryEngine.execute(
+                inventory: inventory,
+                usage: nil,
+                options: SkillQueryOptions(scopes: [.projectUser]),
+                generatedAt: fixedNow
+            )
+            try runner.expectEqual(projectUserOnly.skills.map(\.name), ["local-helper"])
+            try runner.expectEqual(projectUserOnly.summary.byScope["projectUser"], 1)
+            try runner.expectEqual(projectUserOnly.summary.byScope["projectGroup"], 0)
+            try runner.expectEqual(projectUserOnly.summary.byScope["allUsers"], 0)
+            try runner.expectEqual(projectUserOnly.filters.scopes, [.projectUser])
+
+            let projectGroupOnly = SkillQueryEngine.execute(
+                inventory: inventory,
+                usage: nil,
+                options: SkillQueryOptions(scopes: [.projectGroup]),
+                generatedAt: fixedNow
+            )
+            try runner.expectEqual(projectGroupOnly.skills.map(\.name), ["team-lint"])
+
+            let noBuiltInAllUsers = SkillQueryEngine.execute(
+                inventory: inventory,
+                usage: nil,
+                options: SkillQueryOptions(scopes: [.allUsers], excludeBuiltIn: true),
+                generatedAt: fixedNow
+            )
+            try runner.expect(!noBuiltInAllUsers.skills.contains { $0.name == "sys-builtin" })
+            try runner.expectEqual(noBuiltInAllUsers.skills.count, 4)
+
+            let unusedResult = SkillQueryEngine.execute(
+                inventory: inventory,
+                usage: usage,
+                options: SkillQueryOptions(unusedOnly: true),
+                generatedAt: fixedNow
+            )
+            try runner.expectEqual(Set(unusedResult.skills.map(\.path)), Set([
+                copyUnused.skillDirectory.rawPath,
+                builtin.skillDirectory.rawPath,
+                projUser.skillDirectory.rawPath
+            ]))
+            for item in unusedResult.skills {
+                let itemUsage = try runner.unwrap(item.usage)
+                try runner.expectEqual(itemUsage.totalInvocations, 0)
+                try runner.expectEqual(itemUsage.tier, .unused)
+            }
+
+            let duplicatesResult = SkillQueryEngine.execute(
+                inventory: inventory,
+                usage: usage,
+                options: SkillQueryOptions(duplicatesOnly: true),
+                generatedAt: fixedNow
+            )
+            try runner.expectEqual(duplicatesResult.summary.duplicateGroupCount, 2)
+            try runner.expectEqual(duplicatesResult.summary.redundantCopyGroupCount, 1)
+            try runner.expectEqual(duplicatesResult.skills.count, 4)
+
+            let dupCopyGroup = try runner.unwrap(duplicatesResult.duplicates.first { $0.skillKey == "dup-copy" })
+            try runner.expectEqual(dupCopyGroup.installationCount, 2)
+            try runner.expectEqual(dupCopyGroup.distinctCanonicalTargets, 2)
+            try runner.expectEqual(dupCopyGroup.hasRedundantCopies, true)
+            try runner.expectEqual(dupCopyGroup.installations.first?.path, copyActive.skillDirectory.rawPath)
+            try runner.expectEqual(dupCopyGroup.installations.first?.usage?.totalInvocations, 2)
+            try runner.expectEqual(dupCopyGroup.installations.last?.path, copyUnused.skillDirectory.rawPath)
+            try runner.expectEqual(dupCopyGroup.installations.last?.usage?.totalInvocations, 0)
+
+            let sharedLinkGroup = try runner.unwrap(duplicatesResult.duplicates.first { $0.skillKey == "shared-link" })
+            try runner.expectEqual(sharedLinkGroup.installationCount, 2)
+            try runner.expectEqual(sharedLinkGroup.distinctCanonicalTargets, 1)
+            try runner.expectEqual(sharedLinkGroup.hasRedundantCopies, false)
+            let aliasItem = try runner.unwrap(sharedLinkGroup.installations.first { $0.path == linkAlias.skillDirectory.rawPath })
+            try runner.expectEqual(aliasItem.mutability, "symlink")
+            try runner.expectEqual(aliasItem.symlinkTarget, linkOrigin.skillDirectory.rawPath)
+
+            let combinedDupUnused = SkillQueryEngine.execute(
+                inventory: inventory,
+                usage: usage,
+                options: SkillQueryOptions(unusedOnly: true, duplicatesOnly: true),
+                generatedAt: fixedNow
+            )
+            try runner.expectEqual(combinedDupUnused.skills.map(\.path), [copyUnused.skillDirectory.rawPath])
+            try runner.expectEqual(combinedDupUnused.duplicates.count, 1)
+            let combinedGroup = try runner.unwrap(combinedDupUnused.duplicates.first)
+            try runner.expectEqual(combinedGroup.skillKey, "dup-copy")
+            try runner.expectEqual(combinedGroup.installations.count, 2)
+            try runner.expectEqual(combinedGroup.installations[0].path, copyActive.skillDirectory.rawPath)
+            try runner.expectEqual(combinedGroup.installations[0].usage?.totalInvocations, 2)
+            try runner.expectEqual(combinedGroup.installations[1].path, copyUnused.skillDirectory.rawPath)
+            try runner.expectEqual(combinedGroup.installations[1].usage?.totalInvocations, 0)
+
+            let jsonData = try SkillQueryEngine.encodeJSON(combinedDupUnused)
+            let jsonString = try runner.unwrap(String(data: jsonData, encoding: .utf8))
+            try runner.expect(jsonString.contains("/home/dev/.cursor/skills/dup-copy"), "JSON paths should not escape forward slashes")
+            try runner.expect(!jsonString.contains("\\/home\\/dev"))
+
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            let decoded = try decoder.decode(SkillQueryResult.self, from: jsonData)
+            try runner.expectEqual(decoded.schemaVersion, 1)
+            try runner.expectEqual(decoded.readOnly, true)
+            try runner.expectEqual(decoded, combinedDupUnused)
+
+            let rendered = SkillQueryEngine.renderHumanText(combinedDupUnused)
+            try runner.expect(rendered.contains("SkillScope (read-only)"))
+            try runner.expect(rendered.contains("dup-copy"))
+        }
+
         runner.finish()
     }
 }
