@@ -15,7 +15,6 @@ public enum TranscriptParsers {
             return []
         }
 
-        // Fast whole-file prefilter using C memmem (~3GB/s on Apple Silicon)
         let hasCandidate = data.withUnsafeBytes { rawBuf -> Bool in
             guard let base = rawBuf.baseAddress else { return false }
             let len = rawBuf.count
@@ -37,6 +36,7 @@ public enum TranscriptParsers {
 
         let fileMtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date()
         let sessionId = deriveSessionId(url: url, source: source)
+        var sessionCwd: String?
         var projectHint = deriveInitialProjectHint(url: url, source: source)
 
         var rawEvents: [UsageEvent] = []
@@ -59,17 +59,16 @@ public enum TranscriptParsers {
                 let lineLen = lineEnd - lineStart
                 let linePtr = base.advanced(by: lineStart)
 
-                // Extract Codex cwd from session_meta on line 0
-                if source == .codex && lineIndex == 0 && lineLen > 0 && lineLen < 32_768 {
-                    let lineData = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: linePtr), count: lineLen, deallocator: .none)
-                    if let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
-                       let payload = obj["payload"] as? [String: Any],
-                       let cwd = payload["cwd"] as? String {
+                // Extract full Codex cwd from session_meta on line 0 (up to 131 KB)
+                if source == .codex && lineIndex == 0 && lineLen > 0 {
+                    let probeLen = min(lineLen, 131_072)
+                    let lineData = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: linePtr), count: probeLen, deallocator: .none)
+                    if let cwd = extractCwdFromSessionMeta(data: lineData) {
+                        sessionCwd = cwd
                         projectHint = URL(fileURLWithPath: cwd).lastPathComponent
                     }
                 }
 
-                // Only parse JSON for lines that contain a skill signal and are not giant base64 image payloads
                 if lineLen > 0 && lineLen < 2_000_000 {
                     let lineHasSkillMd = containsBytes(haystack: linePtr, haystackLen: lineLen, needle: skillMdNeedle)
                     let lineHasClaudeTool = source == .claude && (
@@ -104,6 +103,7 @@ public enum TranscriptParsers {
                             parseCodexLine(
                                 data: lineData,
                                 sessionId: sessionId,
+                                sessionCwd: sessionCwd,
                                 projectHint: projectHint,
                                 fallbackDate: fileMtime,
                                 isoFrac: isoFrac,
@@ -159,7 +159,7 @@ public enum TranscriptParsers {
             }
             if toolName == "Read" || toolName == "read_file" {
                 if let rawPath = (input["path"] as? String) ?? (input["file_path"] as? String),
-                   let extracted = extractSkillFromPath(rawPath) {
+                   let extracted = extractSkillFromPath(rawPath, relativeTo: nil) {
                     out.append(UsageEvent(
                         skillName: extracted.skillName,
                         skillPath: extracted.canonicalDir,
@@ -211,7 +211,7 @@ public enum TranscriptParsers {
                 continue
             }
             let unquoted = unwrapNestedJSONQuotes(rawPathVal)
-            if let extracted = extractSkillFromPath(unquoted) {
+            if let extracted = extractSkillFromPath(unquoted, relativeTo: nil) {
                 out.append(UsageEvent(
                     skillName: extracted.skillName,
                     skillPath: extracted.canonicalDir,
@@ -230,6 +230,7 @@ public enum TranscriptParsers {
     private static func parseCodexLine(
         data: Data,
         sessionId: String,
+        sessionCwd: String?,
         projectHint: String?,
         fallbackDate: Date,
         isoFrac: ISO8601DateFormatter,
@@ -248,13 +249,13 @@ public enum TranscriptParsers {
         let rawArgs = (payload["arguments"] as? String) ?? (payload["input"] as? String) ?? ""
         guard rawArgs.contains("SKILL.md") else { return }
 
-        // Ignore shell commands that are merely writing/creating a SKILL.md via heredoc
-        if rawArgs.contains("cat >") && rawArgs.contains("SKILL.md") {
+        // Ignore commands that are clearly writing/deleting/renaming SKILL.md rather than loading it
+        if isLikelyWriteOrMaintenanceCommand(rawArgs) {
             return
         }
 
         for candidatePath in extractSkillPathsFromText(rawArgs) {
-            if let extracted = extractSkillFromPath(candidatePath) {
+            if let extracted = extractSkillFromPath(candidatePath, relativeTo: sessionCwd) {
                 out.append(UsageEvent(
                     skillName: extracted.skillName,
                     skillPath: extracted.canonicalDir,
@@ -266,6 +267,19 @@ public enum TranscriptParsers {
                 ))
             }
         }
+    }
+
+    private static func isLikelyWriteOrMaintenanceCommand(_ rawArgs: String) -> Bool {
+        let lower = rawArgs.lowercased()
+        let writeSignals = [
+            "cat >", "cat >>", "tee ", "rm -", "mv ", "write_text(", ".write("
+        ]
+        for sig in writeSignals {
+            if lower.contains(sig) {
+                return true
+            }
+        }
+        return false
     }
 
     // MARK: - Claude Code JSONL
@@ -310,7 +324,7 @@ public enum TranscriptParsers {
                     }
                 } else if name == "Read",
                           let rawPath = (input["file_path"] as? String) ?? (input["path"] as? String),
-                          let extracted = extractSkillFromPath(rawPath) {
+                          let extracted = extractSkillFromPath(rawPath, relativeTo: nil) {
                     out.append(UsageEvent(
                         skillName: extracted.skillName,
                         skillPath: extracted.canonicalDir,
@@ -323,22 +337,34 @@ public enum TranscriptParsers {
                 }
             }
         } else if recordType == "user",
-                  let message = obj["message"] as? [String: Any],
-                  let text = message["content"] as? String,
-                  let start = text.range(of: "<command-name>"),
-                  let end = text.range(of: "</command-name>", range: start.upperBound..<text.endIndex) {
-            let cmd = String(text[start.upperBound..<end.lowerBound])
-                .trimmingCharacters(in: CharacterSet(charactersIn: "/ \n\t"))
-            if !cmd.isEmpty && (knownSkillNames.isEmpty || knownSkillNames.contains(cmd.lowercased())) {
-                out.append(UsageEvent(
-                    skillName: cmd,
-                    skillPath: nil,
-                    source: .claude,
-                    matchKind: .slashCommand,
-                    sessionId: sessionId,
-                    projectHint: projectHint,
-                    timestamp: ts
-                ))
+                  let message = obj["message"] as? [String: Any] {
+            var userTexts: [String] = []
+            if let text = message["content"] as? String {
+                userTexts.append(text)
+            } else if let blocks = message["content"] as? [[String: Any]] {
+                for block in blocks {
+                    if let text = block["text"] as? String {
+                        userTexts.append(text)
+                    }
+                }
+            }
+            for text in userTexts {
+                if let start = text.range(of: "<command-name>"),
+                   let end = text.range(of: "</command-name>", range: start.upperBound..<text.endIndex) {
+                    let cmd = String(text[start.upperBound..<end.lowerBound])
+                        .trimmingCharacters(in: CharacterSet(charactersIn: "/ \n\t"))
+                    if !cmd.isEmpty && (knownSkillNames.isEmpty || knownSkillNames.contains(cmd.lowercased())) {
+                        out.append(UsageEvent(
+                            skillName: cmd,
+                            skillPath: nil,
+                            source: .claude,
+                            matchKind: .slashCommand,
+                            sessionId: sessionId,
+                            projectHint: projectHint,
+                            timestamp: ts
+                        ))
+                    }
+                }
             }
         }
     }
@@ -347,7 +373,6 @@ public enum TranscriptParsers {
 
     private static func deduplicateSessionEvents(_ events: [UsageEvent]) -> [UsageEvent] {
         guard events.count > 1 else { return events }
-        // Deduplicate chunked reads (e.g. offset/limit reads of the same SKILL.md in one session within 5 minutes)
         var kept: [UsageEvent] = []
         var lastSeenByKey: [String: Date] = [:]
 
@@ -362,43 +387,81 @@ public enum TranscriptParsers {
         return kept
     }
 
-    public static func extractSkillFromPath(_ rawPath: String) -> (skillName: String, canonicalDir: String)? {
-        let trimmed = rawPath.trimmingCharacters(in: CharacterSet(charactersIn: "\"'` \n\t"))
-        guard trimmed.hasSuffix("/SKILL.md") || trimmed == "SKILL.md" else {
+    public static func extractSkillFromPath(
+        _ rawPath: String,
+        relativeTo baseDirectory: String? = nil,
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
+    ) -> (skillName: String, canonicalDir: String)? {
+        var cleaned = rawPath
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\"'` \n\t§•·"))
+            .replacingOccurrences(of: "\\/", with: "/")
+
+        guard cleaned.hasSuffix("/SKILL.md") else {
             return nil
         }
-        let expanded: String
-        if trimmed.hasPrefix("~/") {
-            expanded = FileManager.default.homeDirectoryForCurrentUser.path + String(trimmed.dropFirst())
+
+        // Reject shell globs, template fragments, or malformed code tokens
+        let forbiddenChars = CharacterSet(charactersIn: "*?{}()[]<>|;\\")
+        if cleaned.rangeOfCharacter(from: forbiddenChars) != nil {
+            return nil
+        }
+
+        // Expand ~/, $HOME/, ${HOME}/
+        if cleaned.hasPrefix("~/") {
+            cleaned = homeDirectory + String(cleaned.dropFirst())
+        } else if cleaned.hasPrefix("$HOME/") {
+            cleaned = homeDirectory + String(cleaned.dropFirst("$HOME".count))
+        } else if cleaned.hasPrefix("${HOME}/") {
+            cleaned = homeDirectory + String(cleaned.dropFirst("${HOME}".count))
+        }
+
+        // Reject unexpanded shell variables like $S/SKILL.md
+        if cleaned.contains("$") {
+            return nil
+        }
+
+        let resolvedURL: URL
+        if cleaned.hasPrefix("/") {
+            resolvedURL = URL(fileURLWithPath: cleaned).standardizedFileURL
+        } else if let base = baseDirectory, !base.isEmpty {
+            resolvedURL = URL(fileURLWithPath: base)
+                .appendingPathComponent(cleaned)
+                .standardizedFileURL
         } else {
-            expanded = trimmed
-        }
-        guard expanded.hasPrefix("/") else {
-            // Relative path like skills/foo/SKILL.md: still extract folder name if unambiguous
-            let comps = expanded.split(separator: "/").map(String.init)
-            if comps.count >= 2 {
-                let name = comps[comps.count - 2]
-                if !name.isEmpty && name != "." && name != ".." && name != "skills" {
-                    return (name, expanded)
-                }
-            }
             return nil
         }
-        let fileURL = URL(fileURLWithPath: expanded)
-        let dirURL = fileURL.deletingLastPathComponent()
+
+        let dirURL = resolvedURL.deletingLastPathComponent()
         let folderName = dirURL.lastPathComponent
-        guard !folderName.isEmpty && folderName != "/" && folderName != "skills" else {
+        guard !folderName.isEmpty,
+              folderName != "/",
+              folderName != ".",
+              folderName != "..",
+              folderName != "skills",
+              folderName != "drafts" else {
             return nil
         }
         let canonicalDir = dirURL.resolvingSymlinksInPath().standardizedFileURL.path
         return (folderName, canonicalDir)
     }
 
-    private static func extractSkillPathsFromText(_ text: String) -> [String] {
+    public static func extractSkillPathsFromText(_ text: String) -> [String] {
+        // Normalize escaped quotes/newlines inside JSON-encoded argument strings
+        let normalized = text
+            .replacingOccurrences(of: "\\n", with: "\n")
+            .replacingOccurrences(of: "\\t", with: "\t")
+            .replacingOccurrences(of: "\\\"", with: "\"")
+
         var found: [String] = []
-        let chars = Array(text)
+        let chars = Array(normalized)
         let needle = Array("SKILL.md")
         guard chars.count >= needle.count else { return [] }
+
+        let delimiters: Set<Character> = [
+            "\"", "'", "`", " ", "\n", "\r", "\t",
+            "(", ")", "[", "]", "{", "}", "<", ">",
+            "=", ",", ";", "|", ":", "\\", "§"
+        ]
 
         var idx = 0
         while idx <= chars.count - needle.count {
@@ -413,7 +476,19 @@ public enum TranscriptParsers {
                 var start = idx
                 while start > 0 {
                     let c = chars[start - 1]
-                    if c == "\"" || c == "'" || c == "`" || c == " " || c == "\n" || c == "\t" || c == "(" || c == "[" || c == "<" || c == "=" || c == "," {
+                    if delimiters.contains(c) {
+                        // Allow ${HOME} braces if immediately preceded by $
+                        if c == "{" && start >= 2 && chars[start - 2] == "$" {
+                            start -= 1
+                            continue
+                        }
+                        if c == "}" {
+                            // Check if this closes ${HOME}
+                            if start >= 6 && String(chars[(start - 6)..<start]) == "${HOME}" {
+                                start -= 1
+                                continue
+                            }
+                        }
                         break
                     }
                     start -= 1
@@ -428,6 +503,29 @@ public enum TranscriptParsers {
             }
         }
         return found
+    }
+
+    private static func extractCwdFromSessionMeta(data: Data) -> String? {
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let payload = obj["payload"] as? [String: Any],
+           let cwd = payload["cwd"] as? String,
+           !cwd.isEmpty {
+            return cwd
+        }
+        if let text = String(data: data, encoding: .utf8),
+           let keyRange = text.range(of: "\"cwd\"") {
+            let afterKey = text[keyRange.upperBound...]
+            if let colon = afterKey.firstIndex(of: ":") {
+                let afterColon = afterKey[afterKey.index(after: colon)...].drop(while: { $0 == " " || $0 == "\t" })
+                if afterColon.first == "\"" {
+                    let body = afterColon.dropFirst()
+                    if let endQuote = body.firstIndex(of: "\"") {
+                        return String(body[..<endQuote]).replacingOccurrences(of: "\\/", with: "/")
+                    }
+                }
+            }
+        }
+        return nil
     }
 
     private static func unwrapNestedJSONQuotes(_ raw: String) -> String {
@@ -450,11 +548,10 @@ public enum TranscriptParsers {
     private static func deriveSessionId(url: URL, source: UsageSourceKind) -> String {
         switch source {
         case .antigravity:
-            // ~/.gemini/antigravity/brain/<conv-id>/.system_generated/logs/transcript.jsonl
             return url
-                .deletingLastPathComponent() // logs
-                .deletingLastPathComponent() // .system_generated
-                .deletingLastPathComponent() // <conv-id>
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
                 .lastPathComponent
         case .cursor, .codex, .claude:
             return url.deletingPathExtension().lastPathComponent
@@ -464,7 +561,6 @@ public enum TranscriptParsers {
     private static func deriveInitialProjectHint(url: URL, source: UsageSourceKind) -> String? {
         switch source {
         case .cursor:
-            // ~/.cursor/projects/<project>/agent-transcripts/<uuid>/<uuid>.jsonl
             let components = url.pathComponents
             if let idx = components.firstIndex(of: "projects"), idx + 1 < components.count {
                 let raw = components[idx + 1]

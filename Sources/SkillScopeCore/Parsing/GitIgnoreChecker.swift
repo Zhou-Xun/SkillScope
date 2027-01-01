@@ -1,36 +1,98 @@
 import Foundation
 
 public struct GitIgnoreChecker: Sendable {
-    private let patterns: [String]
+    private struct Rule: Sendable {
+        let pattern: String
+        let negated: Bool
+    }
+
+    private let rules: [Rule]
 
     public init(projectRoot: String) {
-        var collected: [String] = []
+        var collected: [Rule] = []
         let rootURL = URL(fileURLWithPath: projectRoot)
-        let candidateFiles = [
-            rootURL.appendingPathComponent(".gitignore"),
-            rootURL.appendingPathComponent(".git/info/exclude")
-        ]
+        var candidateFiles = [rootURL.appendingPathComponent(".gitignore")]
+        if let gitDir = Self.resolveGitDirectory(projectRoot: projectRoot) {
+            candidateFiles.append(gitDir.appendingPathComponent("info/exclude"))
+        }
         for fileURL in candidateFiles {
             if let content = try? String(contentsOf: fileURL, encoding: .utf8) {
                 for rawLine in content.components(separatedBy: .newlines) {
                     let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-                    if trimmed.isEmpty || trimmed.hasPrefix("#") || trimmed.hasPrefix("!") {
+                    if trimmed.isEmpty || trimmed.hasPrefix("#") {
                         continue
                     }
-                    collected.append(trimmed)
+                    if trimmed.hasPrefix("!") {
+                        let p = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
+                        if !p.isEmpty {
+                            collected.append(Rule(pattern: p, negated: true))
+                        }
+                    } else {
+                        collected.append(Rule(pattern: trimmed, negated: false))
+                    }
                 }
             }
         }
-        self.patterns = collected
+        self.rules = collected
     }
 
     public init(patterns: [String]) {
-        self.patterns = patterns
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty && !$0.hasPrefix("#") && !$0.hasPrefix("!") }
+        self.rules = patterns.compactMap { raw in
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") { return nil }
+            if trimmed.hasPrefix("!") {
+                let p = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
+                return p.isEmpty ? nil : Rule(pattern: p, negated: true)
+            }
+            return Rule(pattern: trimmed, negated: false)
+        }
+    }
+
+    /// Resolves `.git` whether it is a standard directory or a worktree/submodule pointer file (`gitdir: ...`).
+    public static func resolveGitDirectory(projectRoot: String) -> URL? {
+        let rootURL = URL(fileURLWithPath: projectRoot).standardizedFileURL
+        let dotGit = rootURL.appendingPathComponent(".git")
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: dotGit.path, isDirectory: &isDir) else {
+            return nil
+        }
+        if isDir.boolValue {
+            return dotGit
+        }
+        guard let content = try? String(contentsOf: dotGit, encoding: .utf8) else {
+            return nil
+        }
+        for line in content.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.lowercased().hasPrefix("gitdir:") {
+                let rawPath = trimmed.dropFirst("gitdir:".count).trimmingCharacters(in: .whitespaces)
+                guard !rawPath.isEmpty else { return nil }
+                let resolved: URL
+                if rawPath.hasPrefix("/") {
+                    resolved = URL(fileURLWithPath: rawPath).standardizedFileURL
+                } else {
+                    resolved = rootURL.appendingPathComponent(rawPath).standardizedFileURL
+                }
+                // Worktrees share info/exclude under commondir when present
+                let commonDirFile = resolved.appendingPathComponent("commondir")
+                if let commonRaw = try? String(contentsOf: commonDirFile, encoding: .utf8)
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                   !commonRaw.isEmpty {
+                    let commonURL = commonRaw.hasPrefix("/")
+                        ? URL(fileURLWithPath: commonRaw).standardizedFileURL
+                        : resolved.appendingPathComponent(commonRaw).standardizedFileURL
+                    if FileManager.default.fileExists(atPath: commonURL.path) {
+                        return commonURL
+                    }
+                }
+                return resolved
+            }
+        }
+        return nil
     }
 
     /// Returns true if a project-relative path (e.g. ".claude/skills/my-skill") is excluded by git rules.
+    /// Evaluates rules in order so later `!` negation rules override earlier ignores.
     public func isExcluded(relativePath: String) -> Bool {
         let normalized = relativePath
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -45,32 +107,25 @@ public struct GitIgnoreChecker: Sendable {
             prefixes.append(acc)
         }
 
-        for rawPattern in patterns {
-            let pattern = rawPattern.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        var excluded = false
+        for rule in rules {
+            let pattern = rule.pattern.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             if pattern.isEmpty { continue }
 
-            // Direct prefix or exact path match (covers ".claude/skills/foo", ".claude/skills/", ".agents/skills.local")
+            let matched: Bool
             if prefixes.contains(pattern) || normalized == pattern || normalized.hasPrefix(pattern + "/") {
-                return true
+                matched = true
+            } else if !pattern.contains("/") {
+                matched = segments.contains { wildcardMatch(pattern: pattern, text: $0) }
+            } else {
+                matched = prefixes.contains { wildcardMatch(pattern: pattern, text: $0) }
             }
 
-            // Basename / single-segment match (e.g. "*.local", "skills.local")
-            if !pattern.contains("/") {
-                for seg in segments {
-                    if wildcardMatch(pattern: pattern, text: seg) {
-                        return true
-                    }
-                }
-            } else {
-                // Path glob match against full path or any directory prefix
-                for prefix in prefixes {
-                    if wildcardMatch(pattern: pattern, text: prefix) {
-                        return true
-                    }
-                }
+            if matched {
+                excluded = !rule.negated
             }
         }
-        return false
+        return excluded
     }
 
     private func wildcardMatch(pattern: String, text: String) -> Bool {
@@ -104,10 +159,10 @@ public struct GitIgnoreChecker: Sendable {
         return pi == p.count
     }
 
+    private static let markerComment = "# Added by SkillScope (项目用户)"
+
     public static func ensureGitExclude(projectRoot: String, relativePath: String) throws {
-        let gitDir = URL(fileURLWithPath: projectRoot).appendingPathComponent(".git")
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: gitDir.path, isDirectory: &isDir), isDir.boolValue else {
+        guard let gitDir = resolveGitDirectory(projectRoot: projectRoot) else {
             return
         }
         let infoDir = gitDir.appendingPathComponent("info")
@@ -123,24 +178,49 @@ public struct GitIgnoreChecker: Sendable {
         if !updated.isEmpty && !updated.hasSuffix("\n") {
             updated.append("\n")
         }
-        updated.append("# Added by SkillScope (项目用户)\n\(entry)/\n")
+        updated.append("\(markerComment)\n\(entry)/\n")
         try updated.write(to: excludeFile, atomically: true, encoding: .utf8)
     }
 
     public static func removeGitExclude(projectRoot: String, relativePath: String) throws {
-        let excludeFile = URL(fileURLWithPath: projectRoot)
-            .appendingPathComponent(".git/info/exclude")
+        guard let gitDir = resolveGitDirectory(projectRoot: projectRoot) else {
+            return
+        }
+        let excludeFile = gitDir.appendingPathComponent("info/exclude")
         guard let existing = try? String(contentsOf: excludeFile, encoding: .utf8) else {
             return
         }
         let entry = relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let filtered = existing
-            .components(separatedBy: .newlines)
-            .filter { line in
-                let trimmed = line.trimmingCharacters(in: .whitespaces)
-                return trimmed != entry && trimmed != entry + "/"
+        let rawLines = existing.components(separatedBy: "\n")
+        var result: [String] = []
+        var changed = false
+        var idx = 0
+
+        while idx < rawLines.count {
+            let trimmed = rawLines[idx].trimmingCharacters(in: .whitespaces)
+            // Drop paired SkillScope comment right before the matching entry
+            if trimmed == markerComment, idx + 1 < rawLines.count {
+                let nextTrimmed = rawLines[idx + 1].trimmingCharacters(in: .whitespaces)
+                if nextTrimmed == entry || nextTrimmed == entry + "/" {
+                    changed = true
+                    idx += 2
+                    continue
+                }
             }
-        let output = filtered.joined(separator: "\n")
+            if trimmed == entry || trimmed == entry + "/" {
+                changed = true
+                idx += 1
+                continue
+            }
+            result.append(rawLines[idx])
+            idx += 1
+        }
+
+        guard changed else { return }
+        var output = result.joined(separator: "\n")
+        if !output.isEmpty && !output.hasSuffix("\n") {
+            output.append("\n")
+        }
         try output.write(to: excludeFile, atomically: true, encoding: .utf8)
     }
 }

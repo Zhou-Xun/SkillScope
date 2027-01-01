@@ -26,14 +26,13 @@ trap 'rm -rf "$TMP_ICON_DIR"' EXIT
 ICONSET_DIR="$TMP_ICON_DIR/AppIcon.iconset"
 mkdir -p "$ICONSET_DIR"
 
-swift - "$ICONSET_DIR" <<'SWIFT'
+cat > "$TMP_ICON_DIR/gen_icon.swift" <<'SWIFT'
 import AppKit
 import Foundation
 
 let iconsetPath = CommandLine.arguments[1]
 
 func renderIcon(size: Int) -> Data? {
-    let cgSize = CGSize(width: size, height: size)
     guard let rep = NSBitmapImageRep(
         bitmapDataPlanes: nil,
         pixelsWide: size,
@@ -143,6 +142,9 @@ for (filename, px) in specs {
     }
 }
 SWIFT
+
+swiftc "$TMP_ICON_DIR/gen_icon.swift" -framework AppKit -o "$TMP_ICON_DIR/gen_icon"
+"$TMP_ICON_DIR/gen_icon" "$ICONSET_DIR"
 
 if command -v iconutil >/dev/null 2>&1; then
     iconutil -c icns "$ICONSET_DIR" -o "$RESOURCES_DIR/AppIcon.icns"

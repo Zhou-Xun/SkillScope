@@ -57,8 +57,9 @@ struct SkillDetailView: View {
                         .controlSize(.small)
                     }
                     Button("保存 SKILL.md") {
-                        store.saveMarkdown(for: skill, content: markdownText)
-                        originalMarkdown = markdownText
+                        if store.saveMarkdown(for: skill, content: markdownText) {
+                            originalMarkdown = markdownText
+                        }
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
@@ -383,6 +384,18 @@ struct SkillDetailView: View {
                 .padding(.vertical, 8)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color.secondary.opacity(0.08))
+            } else if case .symlink(let target) = skill.mutability {
+                HStack(spacing: 6) {
+                    Image(systemName: "link")
+                        .foregroundStyle(.purple)
+                    Text("软链接提示：保存修改会直接更新共享目标文件 \(SkillPath(target).displayPath)/SKILL.md。")
+                }
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.purple.opacity(0.1))
             }
 
             if skill.mutability.isReadOnly {

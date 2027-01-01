@@ -301,6 +301,136 @@ struct SkillScopeTestMain {
             }
         }
 
+        await runner.test("TranscriptParsers expands $HOME, resolves Codex cwd relative paths, rejects malformed tokens, and preserves pathless hits") {
+            try await withTempDirectory { temp in
+                let homeDir = temp.appendingPathComponent("fakehome")
+                let ardiaDir = homeDir.appendingPathComponent(".agents/skills/ardia")
+                let workRepo = temp.appendingPathComponent("work/repo")
+                let localSkillDir = workRepo.appendingPathComponent("skills/deploy-check")
+                try writeFixtureFile(at: ardiaDir.appendingPathComponent("SKILL.md"), content: "---\nname: ardia\n---\n")
+                try writeFixtureFile(at: localSkillDir.appendingPathComponent("SKILL.md"), content: "---\nname: deploy-check\n---\n")
+
+                // Direct path normalization checks
+                let expandedHome = TranscriptParsers.extractSkillFromPath(
+                    "$HOME/.agents/skills/ardia/SKILL.md",
+                    relativeTo: nil,
+                    homeDirectory: homeDir.path
+                )
+                try runner.expectEqual(expandedHome?.skillName, "ardia")
+                try runner.expectEqual(expandedHome?.canonicalDir, ardiaDir.resolvingSymlinksInPath().standardizedFileURL.path)
+
+                let strippedPrefix = TranscriptParsers.extractSkillFromPath(
+                    "§~/.agents/skills/ardia/SKILL.md",
+                    relativeTo: nil,
+                    homeDirectory: homeDir.path
+                )
+                try runner.expectEqual(strippedPrefix?.skillName, "ardia")
+
+                let resolvedRel = TranscriptParsers.extractSkillFromPath(
+                    "skills/deploy-check/SKILL.md",
+                    relativeTo: workRepo.path,
+                    homeDirectory: homeDir.path
+                )
+                try runner.expectEqual(resolvedRel?.skillName, "deploy-check")
+                try runner.expectEqual(resolvedRel?.canonicalDir, localSkillDir.resolvingSymlinksInPath().standardizedFileURL.path)
+
+                // Reject malformed/glob fragments
+                try runner.expect(TranscriptParsers.extractSkillFromPath("skills/drafts/*/SKILL.md", relativeTo: workRepo.path) == nil)
+                try runner.expect(TranscriptParsers.extractSkillFromPath("spreadsheets}/SKILL.md", relativeTo: workRepo.path) == nil)
+                try runner.expect(TranscriptParsers.extractSkillFromPath("$S/SKILL.md", relativeTo: workRepo.path) == nil)
+
+                // Verify pathless slash/tool hits merge cleanly alongside direct path hits
+                let now = Date()
+                let evPath = UsageEvent(skillName: "ardia", skillPath: ardiaDir.path, source: .codex, matchKind: .definitionRead, sessionId: "s1", projectHint: nil, timestamp: now)
+                let evSlash = UsageEvent(skillName: "ardia", skillPath: nil, source: .claude, matchKind: .toolInvocation, sessionId: "s2", projectHint: nil, timestamp: now)
+                let agg = UsageIndexEngine.aggregate(events: [evPath, evSlash], now: now)
+                let snap = UsageIndexSnapshot(
+                    statsBySkillKey: agg.byKey,
+                    statsByCanonicalPath: agg.byPath,
+                    pathlessStatsBySkillKey: agg.pathlessByKey,
+                    totalFilesScanned: 1,
+                    cacheHits: 0,
+                    filesParsed: 1,
+                    totalEvents: 2,
+                    scanDurationMs: 1,
+                    indexedAt: now
+                )
+                let ardiaRec = SkillRecord(
+                    name: "ardia", folderName: "ardia", description: "", scope: .allUsers(.currentUserGlobal),
+                    agent: .agents, lifecycle: .enabled, mutability: .mutable,
+                    skillDirectory: SkillPath(ardiaDir.path), definitionFile: SkillPath(ardiaDir.appendingPathComponent("SKILL.md").path),
+                    resolvedCanonicalDirectory: ardiaDir.path, frontmatter: SkillFrontmatter(), fileCount: 1, totalBytes: 10, modifiedAt: now
+                )
+                let otherCopyRec = SkillRecord(
+                    name: "ardia", folderName: "ardia", description: "", scope: .allUsers(.currentUserGlobal),
+                    agent: .claude, lifecycle: .enabled, mutability: .mutable,
+                    skillDirectory: SkillPath(temp.appendingPathComponent("other/ardia").path),
+                    definitionFile: SkillPath(temp.appendingPathComponent("other/ardia/SKILL.md").path),
+                    resolvedCanonicalDirectory: temp.appendingPathComponent("other/ardia").path,
+                    frontmatter: SkillFrontmatter(), fileCount: 1, totalBytes: 10, modifiedAt: now
+                )
+                try runner.expectEqual(snap.stats(for: ardiaRec).totalInvocations, 2, "canonical copy should include both direct path hit and pathless slash hit")
+                try runner.expectEqual(snap.stats(for: otherCopyRec).totalInvocations, 1, "copy without path hits still reflects pathless invocation only, not other copy's path hit")
+            }
+        }
+
+        await runner.test("GitIgnoreChecker supports worktree .git files, ! negation rules, and clean exclude removal") {
+            try await withTempDirectory { temp in
+                let commonGit = temp.appendingPathComponent("main-repo/.git")
+                let wtGitDir = commonGit.appendingPathComponent("worktrees/wt1")
+                let wtRoot = temp.appendingPathComponent("wt1")
+                try FileManager.default.createDirectory(at: commonGit.appendingPathComponent("info"), withIntermediateDirectories: true)
+                try writeFixtureFile(at: wtGitDir.appendingPathComponent("commondir"), content: "../..\n")
+                try writeFixtureFile(at: wtRoot.appendingPathComponent(".git"), content: "gitdir: \(wtGitDir.path)\n")
+                try writeFixtureFile(at: wtRoot.appendingPathComponent(".gitignore"), content: """
+                .claude/skills/*
+                !.claude/skills/team-shared
+                """)
+
+                try GitIgnoreChecker.ensureGitExclude(projectRoot: wtRoot.path, relativePath: ".claude/skills/my-local")
+                let checker = GitIgnoreChecker(projectRoot: wtRoot.path)
+                try runner.expect(checker.isExcluded(relativePath: ".claude/skills/my-local"), "worktree commondir info/exclude should apply")
+                try runner.expect(!checker.isExcluded(relativePath: ".claude/skills/team-shared"), "! negation should un-ignore team skill")
+
+                try GitIgnoreChecker.removeGitExclude(projectRoot: wtRoot.path, relativePath: ".claude/skills/my-local")
+                let excludeContent = try String(contentsOf: commonGit.appendingPathComponent("info/exclude"), encoding: .utf8)
+                try runner.expect(!excludeContent.contains("my-local"), "entry removed cleanly")
+                try runner.expect(!excludeContent.contains("Added by SkillScope"), "paired comment removed cleanly")
+            }
+        }
+
+        await runner.test("ProjectRegistry remembers removed auto-discovered projects and scans Codex plugin caches") {
+            try await withTempDirectory { temp in
+                let home = temp.appendingPathComponent("home")
+                let activeProj = temp.appendingPathComponent("projects/demo-app")
+                try FileManager.default.createDirectory(at: activeProj, withIntermediateDirectories: true)
+                try writeFixtureFile(
+                    at: home.appendingPathComponent(".codex/sessions/2027/01/01/rollout-1.jsonl"),
+                    content: #"{"type":"session_meta","payload":{"cwd":"\#(activeProj.path)"}}"# + "\n"
+                )
+                try writeFixtureFile(
+                    at: home.appendingPathComponent(".codex/plugins/cache/openai/gdrive/1.0/skills/google-drive/SKILL.md"),
+                    content: "---\nname: google-drive\ndescription: Drive helper\n---\n"
+                )
+
+                let registry = ProjectRegistry(
+                    storageURL: temp.appendingPathComponent("projects.json"),
+                    homeDirectory: home
+                )
+                let initial = registry.loadProjects(includeAutoDiscovered: true)
+                try runner.expectEqual(initial.count, 1, "should auto-discover Codex project")
+
+                let afterRemove = try registry.removeProject(path: activeProj.path)
+                try runner.expectEqual(afterRemove.count, 0, "removed auto-discovered project must stay excluded")
+
+                let afterReadd = try registry.addProject(path: activeProj.path)
+                try runner.expectEqual(afterReadd.count, 1, "re-adding project clears exclusion")
+
+                let scan = SkillScanner().scan(configuration: ScanConfiguration(homeDirectory: home, systemRoots: [], projects: []))
+                try runner.expect(scan.skills.contains { $0.name == "google-drive" && $0.agent == .codex }, "should scan ~/.codex/plugins/cache")
+            }
+        }
+
         runner.finish()
     }
 }

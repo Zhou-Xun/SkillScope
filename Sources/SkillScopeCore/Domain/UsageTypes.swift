@@ -162,6 +162,7 @@ public struct UsageScanProgress: Sendable {
 public struct UsageIndexSnapshot: Sendable {
     public let statsBySkillKey: [String: SkillUsageStats]
     public let statsByCanonicalPath: [String: SkillUsageStats]
+    public let pathlessStatsBySkillKey: [String: SkillUsageStats]
     public let totalFilesScanned: Int
     public let cacheHits: Int
     public let filesParsed: Int
@@ -172,6 +173,7 @@ public struct UsageIndexSnapshot: Sendable {
     public static let empty = UsageIndexSnapshot(
         statsBySkillKey: [:],
         statsByCanonicalPath: [:],
+        pathlessStatsBySkillKey: [:],
         totalFilesScanned: 0,
         cacheHits: 0,
         filesParsed: 0,
@@ -183,6 +185,7 @@ public struct UsageIndexSnapshot: Sendable {
     public init(
         statsBySkillKey: [String: SkillUsageStats],
         statsByCanonicalPath: [String: SkillUsageStats],
+        pathlessStatsBySkillKey: [String: SkillUsageStats] = [:],
         totalFilesScanned: Int,
         cacheHits: Int,
         filesParsed: Int,
@@ -192,6 +195,7 @@ public struct UsageIndexSnapshot: Sendable {
     ) {
         self.statsBySkillKey = statsBySkillKey
         self.statsByCanonicalPath = statsByCanonicalPath
+        self.pathlessStatsBySkillKey = pathlessStatsBySkillKey
         self.totalFilesScanned = totalFilesScanned
         self.cacheHits = cacheHits
         self.filesParsed = filesParsed
@@ -208,19 +212,13 @@ public struct UsageIndexSnapshot: Sendable {
         statsBySkillKey[skill.normalizedKey] ?? .empty
     }
 
-    /// Primary display stats: exact canonical path hits if recorded, otherwise falls back to skill-name hits
-    /// only when no path-specific hit exists anywhere for that name (e.g. slash commands without paths).
+    /// Primary display stats: exact canonical path hits if recorded, merged with pathless slash/tool invocations
+    /// when no path-specific event exists for this skill copy.
     public func stats(for skill: SkillRecord) -> SkillUsageStats {
         let direct = directStats(for: skill)
         if direct.totalInvocations > 0 {
             return direct
         }
-        let combined = combinedStats(for: skill)
-        // Include pathless slash/tool invocations (where skillPath == nil) even if another copy has path hits
-        let hasPathSpecificEventsElsewhere = combined.recentEvents.contains { $0.skillPath != nil }
-        if !hasPathSpecificEventsElsewhere {
-            return combined
-        }
-        return .empty
+        return pathlessStatsBySkillKey[skill.normalizedKey] ?? .empty
     }
 }

@@ -62,6 +62,8 @@ final class AppStore: ObservableObject {
     private let registry = ProjectRegistry()
     private let usageEngine = UsageIndexEngine()
     private let manager = SkillManager()
+    private var inventoryGeneration: Int = 0
+    private var usageGeneration: Int = 0
     private var usageTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
 
@@ -140,7 +142,9 @@ final class AppStore: ObservableObject {
         refreshInventory(triggerUsageScan: true)
     }
 
-    func refreshInventory(triggerUsageScan: Bool = false) {
+    func refreshInventory(triggerUsageScan: Bool = false, selectAfterScan: Set<String>? = nil) {
+        inventoryGeneration += 1
+        let expectedGen = inventoryGeneration
         isScanningInventory = true
         let registryRef = self.registry
         let scannerRef = self.scanner
@@ -154,11 +158,15 @@ final class AppStore: ObservableObject {
             )
             let snapshot = scannerRef.scan(configuration: config)
             await MainActor.run {
+                guard self.inventoryGeneration == expectedGen else { return }
                 self.inventory = snapshot
                 self.isScanningInventory = false
-                // Drop stale selections
                 let liveIDs = Set(snapshot.skills.map(\.id))
-                self.selectedSkillIDs = self.selectedSkillIDs.intersection(liveIDs)
+                if let targetSelection = selectAfterScan {
+                    self.selectedSkillIDs = targetSelection.intersection(liveIDs)
+                } else {
+                    self.selectedSkillIDs = self.selectedSkillIDs.intersection(liveIDs)
+                }
                 if triggerUsageScan {
                     self.refreshUsageIndex()
                 }
@@ -168,6 +176,8 @@ final class AppStore: ObservableObject {
 
     func refreshUsageIndex() {
         usageTask?.cancel()
+        usageGeneration += 1
+        let expectedGen = usageGeneration
         isScanningUsage = true
         let knownNames = Set(inventory.skills.map(\.normalizedKey))
         let engineRef = self.usageEngine
@@ -175,11 +185,13 @@ final class AppStore: ObservableObject {
         usageTask = Task.detached(priority: .utility) {
             let snapshot = await engineRef.buildIndex(knownSkillNames: knownNames) { progress in
                 Task { @MainActor in
+                    guard self.usageGeneration == expectedGen, self.isScanningUsage else { return }
                     self.usageProgress = progress
                 }
             }
             guard !Task.isCancelled else { return }
             await MainActor.run {
+                guard self.usageGeneration == expectedGen else { return }
                 self.usage = snapshot
                 self.isScanningUsage = false
                 self.usageProgress = nil
@@ -233,7 +245,8 @@ final class AppStore: ObservableObject {
     }
 
     func confirmDelete(_ records: [SkillRecord]) {
-        var deleted = 0
+        var trashedCount = 0
+        var unlinkedCount = 0
         var skippedReadOnly = 0
         var firstError: String?
 
@@ -242,9 +255,14 @@ final class AppStore: ObservableObject {
                 skippedReadOnly += 1
                 continue
             }
+            let wasSymlink = rec.mutability.isSymlink
             do {
                 _ = try manager.deleteSkill(rec)
-                deleted += 1
+                if wasSymlink {
+                    unlinkedCount += 1
+                } else {
+                    trashedCount += 1
+                }
                 selectedSkillIDs.remove(rec.id)
             } catch {
                 if firstError == nil { firstError = error.localizedDescription }
@@ -256,9 +274,12 @@ final class AppStore: ObservableObject {
 
         if let firstError {
             showToast(firstError, isError: true)
-        } else if deleted > 0 {
+        } else if trashedCount > 0 || unlinkedCount > 0 {
+            var parts: [String] = []
+            if trashedCount > 0 { parts.append("移到废纸篓 \(trashedCount) 个") }
+            if unlinkedCount > 0 { parts.append("移除软链接 \(unlinkedCount) 个") }
             let suffix = skippedReadOnly > 0 ? "（跳过 \(skippedReadOnly) 个只读内置技能）" : ""
-            showToast("已移除 \(deleted) 个技能到废纸篓\(suffix)")
+            showToast("已完成：" + parts.joined(separator: "，") + suffix)
         } else if skippedReadOnly > 0 {
             showToast("所选技能均为受保护的内置只读技能，未执行删除", isError: true)
         }
@@ -295,16 +316,21 @@ final class AppStore: ObservableObject {
         mode: TransferMode
     ) -> Bool {
         var succeeded = 0
+        var newPaths = Set<String>()
         var firstError: String?
         for rec in records {
             do {
-                _ = try manager.transferSkill(rec, to: destination, mode: mode)
+                let targetURL = try manager.transferSkill(rec, to: destination, mode: mode)
+                newPaths.insert(targetURL.standardizedFileURL.path)
                 succeeded += 1
             } catch {
                 if firstError == nil { firstError = error.localizedDescription }
             }
         }
-        refreshInventory(triggerUsageScan: false)
+        refreshInventory(
+            triggerUsageScan: false,
+            selectAfterScan: newPaths.isEmpty ? nil : newPaths
+        )
         if let firstError {
             showToast(firstError, isError: true)
             return false
@@ -331,8 +357,7 @@ final class AppStore: ObservableObject {
                 disableModelInvocation: disableModelInvocation,
                 destination: destination
             )
-            refreshInventory(triggerUsageScan: false)
-            selectedSkillIDs = [url.standardizedFileURL.path]
+            refreshInventory(triggerUsageScan: false, selectAfterScan: [url.standardizedFileURL.path])
             showToast("已创建技能「\(name)」至「\(destination.category.title)」")
             return nil
         } catch {
@@ -343,8 +368,7 @@ final class AppStore: ObservableObject {
     func importSkill(from sourceURL: URL, destination: ScopeDestination) -> String? {
         do {
             let url = try manager.importSkill(from: sourceURL, destination: destination)
-            refreshInventory(triggerUsageScan: false)
-            selectedSkillIDs = [url.standardizedFileURL.path]
+            refreshInventory(triggerUsageScan: false, selectAfterScan: [url.standardizedFileURL.path])
             showToast("已导入技能「\(sourceURL.lastPathComponent)」至「\(destination.category.title)」")
             return nil
         } catch {
@@ -352,13 +376,16 @@ final class AppStore: ObservableObject {
         }
     }
 
-    func saveMarkdown(for skill: SkillRecord, content: String) {
+    @discardableResult
+    func saveMarkdown(for skill: SkillRecord, content: String) -> Bool {
         do {
             try manager.saveSkillMarkdown(skill, content: content)
             refreshInventory(triggerUsageScan: false)
             showToast("已保存 \(skill.name)/SKILL.md")
+            return true
         } catch {
             showToast(error.localizedDescription, isError: true)
+            return false
         }
     }
 

@@ -104,11 +104,15 @@ public final class SkillScanner: Sendable {
             }
         }
 
-        // 3. Plugin-bundled global skills (~/.cursor/plugins/**/skills, ~/.gemini/config/plugins/*/skills)
+        // 3. Plugin-bundled global skills
         if configuration.includePluginSkills {
             let pluginRoots: [(relative: String, agent: SkillAgent)] = [
                 (".cursor/plugins/local", .cursor),
                 (".cursor/plugins/cache", .cursor),
+                (".codex/plugins/local", .codex),
+                (".codex/plugins/cache", .codex),
+                (".claude/plugins/local", .claude),
+                (".claude/plugins/cache", .claude),
                 (".gemini/config/plugins", .antigravity)
             ]
             for entry in pluginRoots {

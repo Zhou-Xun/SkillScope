@@ -88,6 +88,9 @@ public actor UsageIndexEngine {
 
         var index = 0
         while index < toParse.count {
+            if Task.isCancelled {
+                break
+            }
             let batchEnd = min(index + concurrency * 4, toParse.count)
             let batch = Array(toParse[index..<batchEnd])
 
@@ -126,20 +129,23 @@ public actor UsageIndexEngine {
             index = batchEnd
         }
 
-        // Prune deleted files from cache and save if dirty
-        let livePaths = Set(candidates.map(\.url.path))
-        let previousCount = cache.count
-        cache = cache.filter { livePaths.contains($0.key) }
-        if filesParsed > 0 || cache.count != previousCount {
-            saveCache()
+        // Prune deleted files from cache and save if dirty (skip pruning on cancelled partial run)
+        if !Task.isCancelled {
+            let livePaths = Set(candidates.map(\.url.path))
+            let previousCount = cache.count
+            cache = cache.filter { livePaths.contains($0.key) }
+            if filesParsed > 0 || cache.count != previousCount {
+                saveCache()
+            }
         }
 
-        let (byKey, byPath) = Self.aggregate(events: allEvents, now: now)
+        let (byKey, byPath, pathlessByKey) = Self.aggregate(events: allEvents, now: now)
         let durationMs = Int(Date().timeIntervalSince(start) * 1000)
 
         return UsageIndexSnapshot(
             statsBySkillKey: byKey,
             statsByCanonicalPath: byPath,
+            pathlessStatsBySkillKey: pathlessByKey,
             totalFilesScanned: total,
             cacheHits: cacheHits,
             filesParsed: filesParsed,
@@ -152,23 +158,39 @@ public actor UsageIndexEngine {
     public static func aggregate(
         events: [UsageEvent],
         now: Date = Date()
-    ) -> (byKey: [String: SkillUsageStats], byPath: [String: SkillUsageStats]) {
+    ) -> (byKey: [String: SkillUsageStats], byPath: [String: SkillUsageStats], pathlessByKey: [String: SkillUsageStats]) {
         var groupedByKey: [String: [UsageEvent]] = [:]
         var groupedByPath: [String: [UsageEvent]] = [:]
+        var pathlessByKey: [String: [UsageEvent]] = [:]
 
         for ev in events {
             let key = ev.skillName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if !key.isEmpty {
                 groupedByKey[key, default: []].append(ev)
+                if ev.skillPath == nil || ev.skillPath?.isEmpty == true {
+                    pathlessByKey[key, default: []].append(ev)
+                }
             }
             if let path = ev.skillPath, !path.isEmpty {
                 groupedByPath[path, default: []].append(ev)
             }
         }
 
+        // Merge pathless slash/tool invocations into every canonical path that shares the same skill name
+        var mergedByPath: [String: [UsageEvent]] = groupedByPath
+        for (path, pathEvents) in groupedByPath {
+            if let first = pathEvents.first {
+                let key = first.skillName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if let extras = pathlessByKey[key], !extras.isEmpty {
+                    mergedByPath[path, default: []].append(contentsOf: extras)
+                }
+            }
+        }
+
         let statsByKey = groupedByKey.mapValues { buildStats(for: $0, now: now) }
-        let statsByPath = groupedByPath.mapValues { buildStats(for: $0, now: now) }
-        return (statsByKey, statsByPath)
+        let statsByPath = mergedByPath.mapValues { buildStats(for: $0, now: now) }
+        let statsPathless = pathlessByKey.mapValues { buildStats(for: $0, now: now) }
+        return (statsByKey, statsByPath, statsPathless)
     }
 
     private static func buildStats(for events: [UsageEvent], now: Date) -> SkillUsageStats {
@@ -345,12 +367,14 @@ public actor UsageIndexEngine {
         return TranscriptCandidate(url: url, source: source, fileSize: size, mtimeEpoch: mtime)
     }
 
+    private static let cacheFormatVersion = 2
+
     private func loadCacheIfNeeded() {
         guard !cacheLoaded else { return }
         cacheLoaded = true
         guard let data = try? Data(contentsOf: configuration.cacheFileURL),
               let decoded = try? JSONDecoder().decode(UsageCacheDiskModel.self, from: data),
-              decoded.version == 1 else {
+              decoded.version == Self.cacheFormatVersion else {
             return
         }
         self.cache = decoded.entries
@@ -359,7 +383,7 @@ public actor UsageIndexEngine {
     private func saveCache() {
         let dir = configuration.cacheFileURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let model = UsageCacheDiskModel(version: 1, entries: cache)
+        let model = UsageCacheDiskModel(version: Self.cacheFormatVersion, entries: cache)
         if let data = try? JSONEncoder().encode(model) {
             try? data.write(to: configuration.cacheFileURL, options: .atomic)
         }

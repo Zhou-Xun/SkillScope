@@ -1,5 +1,10 @@
 import Foundation
 
+private struct ProjectRegistryStoreModel: Codable, Sendable {
+    var savedPaths: [String]
+    var excludedAutoPaths: [String]
+}
+
 public final class ProjectRegistry: Sendable {
     private let storageURL: URL
     private let homeDirectory: URL
@@ -21,6 +26,8 @@ public final class ProjectRegistry: Sendable {
     }
 
     public func loadProjects(includeAutoDiscovered: Bool = true) -> [ProjectReference] {
+        let state = loadState()
+        let excluded = Set(state.excludedAutoPaths.map { URL(fileURLWithPath: $0).standardizedFileURL.path })
         var seen = Set<String>()
         var result: [ProjectReference] = []
 
@@ -33,17 +40,20 @@ public final class ProjectRegistry: Sendable {
             }
             seen.insert(standardized)
             let url = URL(fileURLWithPath: standardized)
-            let isGit = FileManager.default.fileExists(atPath: url.appendingPathComponent(".git").path)
+            let isGit = GitIgnoreChecker.resolveGitDirectory(projectRoot: standardized) != nil
             result.append(ProjectReference(name: url.lastPathComponent, rootPath: standardized, isGitRepository: isGit))
         }
 
-        for saved in loadSavedPaths() {
+        for saved in state.savedPaths {
             appendIfValid(saved)
         }
 
         if includeAutoDiscovered {
             for discovered in discoverRecentCodexProjects(limit: 40) {
-                appendIfValid(discovered)
+                let std = URL(fileURLWithPath: discovered).standardizedFileURL.path
+                if !excluded.contains(std) {
+                    appendIfValid(std)
+                }
             }
         }
 
@@ -51,38 +61,54 @@ public final class ProjectRegistry: Sendable {
     }
 
     public func loadSavedPaths() -> [String] {
-        guard let data = try? Data(contentsOf: storageURL),
-              let paths = try? JSONDecoder().decode([String].self, from: data) else {
-            return []
-        }
-        return paths
+        loadState().savedPaths
     }
 
     public func addProject(path: String) throws -> [ProjectReference] {
         let standardized = URL(fileURLWithPath: path).standardizedFileURL.path
-        var saved = loadSavedPaths()
-        if !saved.contains(standardized) {
-            saved.append(standardized)
-            try persist(paths: saved)
+        var state = loadState()
+        if !state.savedPaths.contains(standardized) {
+            state.savedPaths.append(standardized)
         }
+        state.excludedAutoPaths.removeAll {
+            URL(fileURLWithPath: $0).standardizedFileURL.path == standardized
+        }
+        try persist(state: state)
         return loadProjects()
     }
 
     public func removeProject(path: String) throws -> [ProjectReference] {
         let standardized = URL(fileURLWithPath: path).standardizedFileURL.path
-        let saved = loadSavedPaths().filter {
-            URL(fileURLWithPath: $0).standardizedFileURL.path != standardized
+        var state = loadState()
+        state.savedPaths.removeAll {
+            URL(fileURLWithPath: $0).standardizedFileURL.path == standardized
         }
-        try persist(paths: saved)
-        return loadProjects(includeAutoDiscovered: false)
+        if !state.excludedAutoPaths.contains(standardized) {
+            state.excludedAutoPaths.append(standardized)
+        }
+        try persist(state: state)
+        return loadProjects(includeAutoDiscovered: true)
     }
 
-    private func persist(paths: [String]) throws {
+    private func loadState() -> ProjectRegistryStoreModel {
+        guard let data = try? Data(contentsOf: storageURL) else {
+            return ProjectRegistryStoreModel(savedPaths: [], excludedAutoPaths: [])
+        }
+        if let decoded = try? JSONDecoder().decode(ProjectRegistryStoreModel.self, from: data) {
+            return decoded
+        }
+        if let legacy = try? JSONDecoder().decode([String].self, from: data) {
+            return ProjectRegistryStoreModel(savedPaths: legacy, excludedAutoPaths: [])
+        }
+        return ProjectRegistryStoreModel(savedPaths: [], excludedAutoPaths: [])
+    }
+
+    private func persist(state: ProjectRegistryStoreModel) throws {
         let dir = storageURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(paths)
+        let data = try encoder.encode(state)
         try data.write(to: storageURL, options: .atomic)
     }
 
@@ -113,7 +139,12 @@ public final class ProjectRegistry: Sendable {
                 continue
             }
             let std = URL(fileURLWithPath: cwd).standardizedFileURL.path
-            if std == homeDirectory.path || std == "/" || std.hasPrefix("/tmp") || std.contains("/.worktrees/") {
+            if std == homeDirectory.path
+                || std == "/"
+                || std.hasPrefix("/tmp")
+                || std.hasPrefix("/private/tmp")
+                || std.contains("/.worktrees/")
+                || std.contains("/Documents/Codex/") {
                 continue
             }
             if !seen.contains(std) && FileManager.default.fileExists(atPath: std) {
@@ -127,7 +158,6 @@ public final class ProjectRegistry: Sendable {
     private func extractCodexCwd(from url: URL) -> String? {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
-        // Read up to 128 KB from line 1 because session_meta can embed base instructions
         let chunk = handle.readData(ofLength: 131_072)
         guard !chunk.isEmpty else { return nil }
         let lineData: Data
@@ -141,12 +171,17 @@ public final class ProjectRegistry: Sendable {
            let cwd = payload["cwd"] as? String {
             return cwd
         }
-        // Fallback: extract `"cwd":"..."` directly if session_meta exceeded 128 KB
         if let text = String(data: lineData, encoding: .utf8),
-           let keyRange = text.range(of: "\"cwd\":\"") {
-            let after = text[keyRange.upperBound...]
-            if let endQuote = after.firstIndex(of: "\"") {
-                return String(after[..<endQuote]).replacingOccurrences(of: "\\/", with: "/")
+           let keyRange = text.range(of: "\"cwd\"") {
+            let afterKey = text[keyRange.upperBound...]
+            if let colon = afterKey.firstIndex(of: ":") {
+                let afterColon = afterKey[afterKey.index(after: colon)...].drop(while: { $0 == " " || $0 == "\t" })
+                if afterColon.first == "\"" {
+                    let body = afterColon.dropFirst()
+                    if let endQuote = body.firstIndex(of: "\"") {
+                        return String(body[..<endQuote]).replacingOccurrences(of: "\\/", with: "/")
+                    }
+                }
             }
         }
         return nil

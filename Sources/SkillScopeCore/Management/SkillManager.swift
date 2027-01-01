@@ -274,6 +274,7 @@ public final class SkillManager: Sendable {
             try syncGitExclude(destination: destination, folderName: trimmedName)
             return targetURL
         } catch {
+            try? fm.removeItem(at: targetURL)
             throw SkillManagementError.filesystemError(error.localizedDescription)
         }
     }
@@ -285,12 +286,16 @@ public final class SkillManager: Sendable {
         destination: ScopeDestination
     ) throws -> URL {
         let fm = FileManager.default
-        let defFile = sourceDirectory.appendingPathComponent("SKILL.md")
-        guard fm.fileExists(atPath: defFile.path) else {
-            throw SkillManagementError.missingDefinitionFile(defFile.path)
+        let enabledFile = sourceDirectory.appendingPathComponent("SKILL.md")
+        let disabledFile = sourceDirectory.appendingPathComponent("SKILL.md.disabled")
+        guard fm.fileExists(atPath: enabledFile.path) || fm.fileExists(atPath: disabledFile.path) else {
+            throw SkillManagementError.missingDefinitionFile(enabledFile.path)
         }
 
         let folderName = sourceDirectory.lastPathComponent
+        guard Self.isValidSkillName(folderName) else {
+            throw SkillManagementError.invalidSkillName(folderName)
+        }
         let targetURL = destination.targetDirectory(
             skillFolderName: folderName,
             homeDirectory: homeDirectory
@@ -305,6 +310,7 @@ public final class SkillManager: Sendable {
             try syncGitExclude(destination: destination, folderName: folderName)
             return targetURL
         } catch {
+            try? fm.removeItem(at: targetURL)
             throw SkillManagementError.filesystemError(error.localizedDescription)
         }
     }
